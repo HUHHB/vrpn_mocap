@@ -23,10 +23,12 @@
 #include "vrpn_mocap/tracker.hpp"
 
 #include <Eigen/Geometry>
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
 #include <regex>
+#include <stdexcept>
 #include <string>
 
 namespace vrpn_mocap
@@ -36,6 +38,27 @@ using geometry_msgs::msg::AccelStamped;
 using geometry_msgs::msg::PoseStamped;
 using geometry_msgs::msg::TwistStamped;
 using namespace std::chrono_literals;
+
+namespace
+{
+
+size_t ValidatedMaxSensorIndex(const int64_t sensor_index)
+{
+  constexpr int64_t absolute_max_sensor_index = 4096;
+  if (sensor_index < 0 || sensor_index > absolute_max_sensor_index) {
+    throw std::invalid_argument("max_sensor_index must be between 0 and 4096");
+  }
+  return static_cast<size_t>(sensor_index);
+}
+
+}  // namespace
+
+std::atomic<uint64_t> Tracker::constructed_count_{0};
+std::atomic<uint64_t> Tracker::destroyed_count_{0};
+std::atomic<uint64_t> Tracker::live_count_{0};
+std::atomic<uint64_t> Tracker::callback_registration_count_{0};
+std::atomic<uint64_t> Tracker::callback_unregistration_count_{0};
+std::atomic<uint64_t> Tracker::publisher_creation_count_global_{0};
 
 std::string Tracker::ValidNodeName(const std::string & tracker_name)
 {
@@ -54,7 +77,15 @@ Tracker::Tracker(const std::string & tracker_name)
   frame_id_(declare_parameter("frame_id", "world")),
   sensor_data_qos_(declare_parameter("sensor_data_qos", true)),
   use_vrpn_timestamps_(declare_parameter("use_vrpn_timestamps", false)),
-  vrpn_tracker_(name_.c_str())
+  publish_pose_(declare_parameter("publish_pose", true)),
+  publish_twist_(declare_parameter("publish_twist", true)),
+  publish_accel_(declare_parameter("publish_accel", true)),
+  diagnostic_logging_(declare_parameter("diagnostic_logging", false)),
+  max_sensor_index_(ValidatedMaxSensorIndex(
+      declare_parameter<int64_t>("max_sensor_index", 64))),
+  connection_(nullptr),
+  vrpn_tracker_(
+    name_.c_str(), nullptr, max_sensor_index_, publish_pose_, publish_twist_, publish_accel_)
 {
   Init();
 
@@ -72,31 +103,141 @@ Tracker::Tracker(
   frame_id_(base_node.get_parameter("frame_id").as_string()),
   sensor_data_qos_(base_node.get_parameter("sensor_data_qos").as_bool()),
   use_vrpn_timestamps_(base_node.get_parameter("use_vrpn_timestamps").as_bool()),
-  vrpn_tracker_(name_.c_str(), connection.get())
+  publish_pose_(base_node.get_parameter("publish_pose").as_bool()),
+  publish_twist_(base_node.get_parameter("publish_twist").as_bool()),
+  publish_accel_(base_node.get_parameter("publish_accel").as_bool()),
+  diagnostic_logging_(base_node.get_parameter("diagnostic_logging").as_bool()),
+  max_sensor_index_(ValidatedMaxSensorIndex(
+      base_node.get_parameter("max_sensor_index").as_int())),
+  connection_(connection),
+  vrpn_tracker_(
+    name_.c_str(), connection.get(), max_sensor_index_, publish_pose_, publish_twist_,
+    publish_accel_)
 {
   Init();
 }
 
 Tracker::~Tracker()
 {
-  vrpn_tracker_.unregister_change_handler(this, &Tracker::HandlePose);
-  vrpn_tracker_.unregister_change_handler(this, &Tracker::HandleTwist);
-  vrpn_tracker_.unregister_change_handler(this, &Tracker::HandleAccel);
+  size_t callbacks_unregistered = 0;
+  if (callback_registrations_) {
+    callbacks_unregistered = callback_registrations_->Reset();
+  }
+
+  ++destroyed_count_;
+  --live_count_;
 
   RCLCPP_INFO_STREAM(this->get_logger(), "Destroyed new tracker " << name_);
+  if (diagnostic_logging_) {
+    RCLCPP_INFO_STREAM(
+      this->get_logger(), "diagnostic tracker_destroyed tracker=" << name_ <<
+        " tracker_ptr=" << static_cast<void *>(this) << " remote_ptr=" <<
+        static_cast<void *>(&vrpn_tracker_) << " callbacks_unregistered=" <<
+        callbacks_unregistered <<
+        " live=" << live_count_.load() << " destroyed=" << destroyed_count_.load());
+  }
 }
 
 void Tracker::Init()
 {
-  vrpn_tracker_.register_change_handler(this, &Tracker::HandlePose);
-  vrpn_tracker_.register_change_handler(this, &Tracker::HandleTwist);
-  vrpn_tracker_.register_change_handler(this, &Tracker::HandleAccel);
+  callback_registrations_.reset(new CallbackRegistrations());
+
+  const auto register_handler = [this](
+    const bool enabled, const std::string & message_type,
+    const CallbackRegistrations::Operation & register_operation,
+    const CallbackRegistrations::Operation & unregister_operation)
+    {
+      if (!enabled) {
+        return;
+      }
+      const bool registered = callback_registrations_->Register(
+        message_type, register_operation,
+        [this, message_type, unregister_operation]() {
+          const int result = unregister_operation();
+          if (result == 0) {
+            ++Tracker::callback_unregistration_count_;
+          } else {
+            RCLCPP_ERROR(
+              this->get_logger(), "Failed to unregister %s callback for tracker %s",
+              message_type.c_str(), name_.c_str());
+          }
+          return result;
+        });
+      if (!registered) {
+        RCLCPP_ERROR(
+          this->get_logger(), "Failed to register %s callback for tracker %s",
+          message_type.c_str(), name_.c_str());
+        throw std::runtime_error(
+                "failed to register " + message_type + " callback for tracker " + name_);
+      }
+      ++callback_registration_count_;
+    };
+
+  register_handler(
+    publish_pose_, "pose",
+    [this]() {return vrpn_tracker_.register_change_handler(this, &Tracker::HandlePose);},
+    [this]() {return vrpn_tracker_.unregister_change_handler(this, &Tracker::HandlePose);});
+  register_handler(
+    publish_twist_, "twist",
+    [this]() {return vrpn_tracker_.register_change_handler(this, &Tracker::HandleTwist);},
+    [this]() {return vrpn_tracker_.unregister_change_handler(this, &Tracker::HandleTwist);});
+  register_handler(
+    publish_accel_, "accel",
+    [this]() {return vrpn_tracker_.register_change_handler(this, &Tracker::HandleAccel);},
+    [this]() {return vrpn_tracker_.unregister_change_handler(this, &Tracker::HandleAccel);});
+
+  ++constructed_count_;
+  ++live_count_;
   vrpn_tracker_.shutup = true;
 
   RCLCPP_INFO_STREAM(this->get_logger(), "Created new tracker " << name_);
+  if (diagnostic_logging_) {
+    RCLCPP_INFO_STREAM(
+      this->get_logger(), "diagnostic tracker_constructed tracker=" << name_ <<
+        " tracker_ptr=" << static_cast<void *>(this) << " remote_ptr=" <<
+        static_cast<void *>(&vrpn_tracker_) << " callback_registrations=" <<
+        callback_registrations_->size() << " live=" << live_count_.load() <<
+        " constructed=" << constructed_count_.load());
+  }
 }
 
-void Tracker::MainLoop() {vrpn_tracker_.mainloop();}
+TrackerLifecycleStats Tracker::GetLifecycleStats()
+{
+  TrackerLifecycleStats stats;
+  stats.constructed = constructed_count_.load();
+  stats.destroyed = destroyed_count_.load();
+  stats.live = live_count_.load();
+  stats.callbacks_registered = callback_registration_count_.load();
+  stats.callbacks_unregistered = callback_unregistration_count_.load();
+  stats.publishers_created = publisher_creation_count_global_.load();
+  return stats;
+}
+
+void Tracker::MainLoop()
+{
+  if (ReportRemoteFault()) {
+    return;
+  }
+  vrpn_tracker_.mainloop();
+  ReportRemoteFault();
+}
+
+bool Tracker::ReportRemoteFault()
+{
+  if (!vrpn_tracker_.has_fault()) {
+    return false;
+  }
+  if (!remote_fault_reported_) {
+    const BoundedTrackerRemote::Fault fault = vrpn_tracker_.fault();
+    RCLCPP_ERROR_STREAM(
+      this->get_logger(), "VRPN sensor preflight fault; requesting normal shutdown: tracker=" <<
+        name_ << " reason=" << static_cast<int>(fault.reason) << " sensor=" << fault.sensor <<
+        " message_type=" << fault.message_type);
+    remote_fault_reported_ = true;
+    rclcpp::shutdown();
+  }
+  return true;
+}
 
 builtin_interfaces::msg::Time Tracker::GetTimestamp(struct timeval vrpn_timestamp)
 {
@@ -116,7 +257,10 @@ void VRPN_CALLBACK Tracker::HandlePose(void * data, const vrpn_TRACKERCB tracker
 
   // lazy initialization of publisher
   auto pub = tracker->GetOrCreatePublisher<PoseStamped>(
-    static_cast<size_t>(tracker_pose.sensor), "pose", &tracker->pose_pubs_);
+    tracker_pose.sensor, "pose", "pose", &tracker->pose_pubs_);
+  if (!pub) {
+    return;
+  }
 
   // populate message
   PoseStamped msg;
@@ -141,7 +285,10 @@ void VRPN_CALLBACK Tracker::HandleTwist(void * data, const vrpn_TRACKERVELCB tra
 
   // lazy initialization of publisher
   auto pub = tracker->GetOrCreatePublisher<TwistStamped>(
-    static_cast<size_t>(tracker_twist.sensor), "twist", &tracker->twist_pubs_);
+    tracker_twist.sensor, "twist", "twist", &tracker->twist_pubs_);
+  if (!pub) {
+    return;
+  }
 
   // populate message
   TwistStamped msg;
@@ -170,7 +317,10 @@ void VRPN_CALLBACK Tracker::HandleAccel(void * data, const vrpn_TRACKERACCCB tra
 
   // lazy initialization of publisher
   auto pub = tracker->GetOrCreatePublisher<AccelStamped>(
-    static_cast<size_t>(tracker_accel.sensor), "accel", &tracker->accel_pubs_);
+    tracker_accel.sensor, "accel", "accel", &tracker->accel_pubs_);
+  if (!pub) {
+    return;
+  }
 
   // populate message
   AccelStamped msg;

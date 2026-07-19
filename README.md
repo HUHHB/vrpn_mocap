@@ -46,6 +46,28 @@ Check out the default [parameter file](config/client.yaml) and
 [launch file](launch/client.launch.yaml). You can then write your own launch
 file with custom configurations.
 
+#### Bounded pose-only containment
+
+The default tracker/message selection remains compatible with upstream: an
+empty allowlist discovers every non-blacklisted tracker and all three message
+types are enabled. The documented sensor-index bound and RSS watchdog are new
+safety behavior. For a deliberately restricted client, use:
+
+```bash
+ros2 launch vrpn_mocap client_containment.launch.yaml server:=<server ip> port:=3883
+```
+
+The containment configuration creates only `g1_body` and `g1_pelvis_calib`,
+keeps only the pose concrete wire handler and user callback, rejects sensor
+indices above 64, records rate-limited process/lifecycle diagnostics, warns at
+512 MiB RSS, and requests a normal shutdown at 1 GiB RSS.
+
+The launch file alone does not apply the process-level `RLIMIT_AS` backstop and
+is not the bounded soak procedure. Use `scripts/bounded_soak.py` for diagnostic
+runs that must remain below 1 GiB; its fixed endpoint/config/executable checks,
+external RSS backstop, 900-second active limit, and bounded cleanup are
+documented below.
+
 #### Parameters
 - `server (string)` -- server name, either ip address or domain name (default: `"localhost"`)
 - `port (int)` -- VRPN server port (default: `3883`)
@@ -57,6 +79,20 @@ file with custom configurations.
 - `multi_sensor (bool)` -- set to true if there are more than one sensor (frame) reporting on
   the same object (default: `false`)
 - `use_vrpn_timestamps (bool)` -- use timestamps coming from VRPN. This ensures that the interval between frames timestamps is not modified (default: `false`)
+- `tracker_allowlist (string array)` -- raw VRPN sender names allowed to create a tracker;
+  an empty array preserves discovery of every non-blacklisted sender (default: `[]`)
+- `publish_pose`, `publish_twist`, `publish_accel (bool)` -- register and publish each
+  user message callback (defaults: all `true`)
+- `max_sensor_index (int)` -- inclusive sensor index bound applied before both the
+  ROS publisher vector and VRPN remote callback array can grow (default: `64`, hard maximum: `4096`)
+- `diagnostic_logging (bool)` -- enable rate-limited lifecycle/process diagnostics (default: `false`)
+- `diagnostic_interval_sec (double)` -- process diagnostic and watchdog interval (default: `5.0`)
+- `rss_watchdog_enabled (bool)` -- enable the RSS watchdog (default: `true`)
+- `rss_warning_mib`, `rss_shutdown_mib (int)` -- one-shot warning and normal shutdown
+  thresholds (defaults: `512`, `1024`)
+
+The read-only, exact-PID RMW soak procedure and the known VRPN 7.35 constraint
+are documented in [docs/VRPN_ML1.md](docs/VRPN_ML1.md).
 
 ### Acknowledgement
 Some ideas are borrowed from the well known

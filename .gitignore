@@ -1,2 +1,6 @@
 # VIM Ycm
 .ycm_extra_conf.py
+
+# Python test/runtime caches
+__pycache__/
+*.py[cod]

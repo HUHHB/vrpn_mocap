@@ -23,11 +23,14 @@
 #ifndef VRPN_MOCAP__CLIENT_HPP_
 #define VRPN_MOCAP__CLIENT_HPP_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "rclcpp/rclcpp.hpp"
+#include "vrpn_mocap/diagnostics.hpp"
 #include "vrpn_mocap/tracker.hpp"
 
 namespace vrpn_mocap
@@ -46,17 +49,33 @@ public:
 private:
   std::string ParseHost();
 
+  static std::shared_ptr<vrpn_Connection> MakeConnection(const std::string & host);
+
   void RefreshConnection();
 
   void MainLoop();
+
+  void DiagnosticTick();
+
+  const std::string frame_id_;
+  const std::string connection_host_;
+  const std::shared_ptr<vrpn_Connection> connection_;
 
   std::unordered_map<std::string, Tracker::SharedPtr> trackers_;
 
   rclcpp::TimerBase::SharedPtr refresh_timer_;
   rclcpp::TimerBase::SharedPtr mainloop_timer_;
+  rclcpp::TimerBase::SharedPtr diagnostic_timer_;
 
-  const std::string frame_id_;
-  const std::shared_ptr<vrpn_Connection> connection_;
+  std::vector<std::string> tracker_allowlist_;
+  bool diagnostic_logging_{false};
+  bool rss_watchdog_enabled_{true};
+  uint32_t rss_metric_failure_count_{0};
+  uint64_t refresh_cycle_count_{0};
+  size_t discovered_sender_count_{0};
+  size_t allowed_sender_count_{0};
+  size_t filtered_sender_count_{0};
+  std::unique_ptr<RssWatchdog> rss_watchdog_;
 };
 
 }  // namespace vrpn_mocap

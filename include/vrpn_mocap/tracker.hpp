@@ -23,6 +23,8 @@
 #ifndef VRPN_MOCAP__TRACKER_HPP_
 #define VRPN_MOCAP__TRACKER_HPP_
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -37,9 +39,21 @@
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "rclcpp/qos.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "vrpn_mocap/bounded_tracker_remote.hpp"
+#include "vrpn_mocap/lifecycle.hpp"
 
 namespace vrpn_mocap
 {
+
+struct TrackerLifecycleStats
+{
+  uint64_t constructed{0};
+  uint64_t destroyed{0};
+  uint64_t live{0};
+  uint64_t callbacks_registered{0};
+  uint64_t callbacks_unregistered{0};
+  uint64_t publishers_created{0};
+};
 
 /**
  * @brief a ROS2 node for tracking a single object in a VRPN network
@@ -60,6 +74,8 @@ public:
    * @brief destructor
    */
   ~Tracker();
+
+  static TrackerLifecycleStats GetLifecycleStats();
 
 protected:
   /**
@@ -95,6 +111,8 @@ public:
 
   void MainLoop();
 
+  bool ReportRemoteFault();
+
   std::string ValidNodeName(const std::string & name);
 
   const std::string name_;
@@ -102,9 +120,15 @@ public:
   const std::string frame_id_;
   const bool sensor_data_qos_;
   const bool use_vrpn_timestamps_;
+  const bool publish_pose_;
+  const bool publish_twist_;
+  const bool publish_accel_;
+  const bool diagnostic_logging_;
+  const size_t max_sensor_index_;
   const std::shared_ptr<vrpn_Connection> connection_;
 
-  vrpn_Tracker_Remote vrpn_tracker_;
+  BoundedTrackerRemote vrpn_tracker_;
+  std::unique_ptr<CallbackRegistrations> callback_registrations_;
 
   std::vector<PublisherT<geometry_msgs::msg::PoseStamped>::SharedPtr> pose_pubs_;
   std::vector<PublisherT<geometry_msgs::msg::TwistStamped>::SharedPtr> twist_pubs_;
@@ -112,33 +136,58 @@ public:
 
   rclcpp::TimerBase::SharedPtr timer_;
 
+  uint64_t publisher_creation_count_{0};
+  bool remote_fault_reported_{false};
+
+  static std::atomic<uint64_t> constructed_count_;
+  static std::atomic<uint64_t> destroyed_count_;
+  static std::atomic<uint64_t> live_count_;
+  static std::atomic<uint64_t> callback_registration_count_;
+  static std::atomic<uint64_t> callback_unregistration_count_;
+  static std::atomic<uint64_t> publisher_creation_count_global_;
+
   template<typename MsgT>
   typename PublisherT<MsgT>::SharedPtr GetOrCreatePublisher(
-    const size_t & sensor_idx, const std::string & channel,
+    const int64_t sensor_idx, const std::string & message_type, const std::string & channel,
     std::vector<typename PublisherT<MsgT>::SharedPtr> * pubs)
   {
-    // expand publisher array size if needed
-    if (pubs->size() <= sensor_idx) {
-      pubs->resize(sensor_idx + 1);
+    size_t bounded_index = 0;
+    if (!ValidSensorIndex(sensor_idx, max_sensor_index_, &bounded_index)) {
+      RCLCPP_ERROR_STREAM_THROTTLE(
+        this->get_logger(), *this->get_clock(), 5000,
+        "Rejecting " << message_type << " sensor index " << sensor_idx <<
+          " (configured maximum: " << max_sensor_index_ << ")");
+      return typename PublisherT<MsgT>::SharedPtr();
     }
 
-    // create publisher if needed
-    const std::string sensor_channel =
-      multi_sensor_ ? channel + std::to_string(sensor_idx) : channel;
-    if (!pubs->at(sensor_idx)) {
-      if (sensor_data_qos_) {
-        pubs->at(sensor_idx) = this->create_publisher<MsgT>(
-          sensor_channel,
-          rclcpp::SensorDataQoS());
-      } else {
-        pubs->at(sensor_idx) = this->create_publisher<MsgT>(
-          sensor_channel,
-          rclcpp::SystemDefaultsQoS());
+    bool created = false;
+    const auto publisher = GetOrCreateBoundedSlot<typename PublisherT<MsgT>::SharedPtr>(
+      sensor_idx, max_sensor_index_, true, pubs,
+      [this, channel](const size_t index) {
+        const std::string sensor_channel =
+        multi_sensor_ ? channel + std::to_string(index) : channel;
+        if (sensor_data_qos_) {
+          return this->create_publisher<MsgT>(sensor_channel, rclcpp::SensorDataQoS());
+        }
+        return this->create_publisher<MsgT>(sensor_channel, rclcpp::SystemDefaultsQoS());
+      },
+      &created);
+
+    if (created) {
+      ++publisher_creation_count_;
+      ++publisher_creation_count_global_;
+      RCLCPP_INFO_STREAM(this->get_logger(), "Creating sensor " << bounded_index);
+      if (diagnostic_logging_) {
+        RCLCPP_INFO_STREAM(
+          this->get_logger(), "diagnostic publisher_created tracker=" << name_ <<
+            " tracker_ptr=" << static_cast<void *>(this) << " remote_ptr=" <<
+            static_cast<void *>(&vrpn_tracker_) << " message_type=" << message_type <<
+            " sensor=" << bounded_index << " instance_publishers=" <<
+            publisher_creation_count_ << " vector_sizes={pose:" << pose_pubs_.size() <<
+            ",twist:" << twist_pubs_.size() << ",accel:" << accel_pubs_.size() << "}");
       }
-      RCLCPP_INFO_STREAM(this->get_logger(), "Creating sensor " << sensor_idx);
     }
-
-    return pubs->at(sensor_idx);
+    return publisher;
   }
 
   builtin_interfaces::msg::Time GetTimestamp(struct timeval vrpn_timestamp);

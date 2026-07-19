@@ -6,4 +6,17 @@
     update_freq: 100.
     refresh_freq: 1.
     multi_sensor: false
+    sensor_data_qos: true
     use_vrpn_timestamps: false
+    # tracker_allowlist is intentionally omitted: Foxy cannot type an empty
+    # YAML sequence. The declared empty string-array default preserves upstream.
+    publish_pose: true
+    publish_twist: true
+    publish_accel: true
+    # Reject malformed indices before any ROS publisher vector resize.
+    max_sensor_index: 64
+    diagnostic_logging: false
+    diagnostic_interval_sec: 5.0
+    rss_watchdog_enabled: true
+    rss_warning_mib: 512
+    rss_shutdown_mib: 1024
