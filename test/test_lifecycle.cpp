@@ -70,18 +70,6 @@ void VRPN_CALLBACK CountPose(void * userdata, const vrpn_TRACKERCB)
   ++(*count);
 }
 
-void VRPN_CALLBACK CountTwist(void * userdata, const vrpn_TRACKERVELCB)
-{
-  int * count = static_cast<int *>(userdata);
-  ++(*count);
-}
-
-void VRPN_CALLBACK CountAccel(void * userdata, const vrpn_TRACKERACCCB)
-{
-  int * count = static_cast<int *>(userdata);
-  ++(*count);
-}
-
 TEST(TrackerDiscovery, AllowlistDuplicateAndRefreshStayBounded)
 {
   using TrackerMap = std::unordered_map<std::string, std::unique_ptr<FakeTracker>>;
@@ -277,7 +265,7 @@ TEST(BoundedTrackerRemote, LoopbackPreflightStopsVrpnInternalExpansion)
 
   vrpn_Tracker_Server server("bounded_gate_test", connection.get(), 10);
   vrpn_mocap::BoundedTrackerRemote remote(
-    "bounded_gate_test", connection.get(), 2, true, true, true);
+    "bounded_gate_test", connection.get(), 2);
   int pose_callbacks = 0;
   ASSERT_EQ(0, remote.register_change_handler(&pose_callbacks, &CountPose));
   const size_t initial_capacity = remote.sensor_callback_capacity();
@@ -314,7 +302,7 @@ TEST(BoundedTrackerRemote, LoopbackPreflightAllowsValidSensor)
 
   vrpn_Tracker_Server server("bounded_valid_test", connection.get(), 3);
   vrpn_mocap::BoundedTrackerRemote remote(
-    "bounded_valid_test", connection.get(), 2, true, true, true);
+    "bounded_valid_test", connection.get(), 2);
   int pose_callbacks = 0;
   ASSERT_EQ(0, remote.register_change_handler(&pose_callbacks, &CountPose));
 
@@ -340,7 +328,7 @@ TEST(BoundedTrackerRemote, ShortPosePayloadFailsBeforeConcreteDecoder)
 
   ExposedTrackerServer server("bounded_short_test", connection.get(), 3);
   vrpn_mocap::BoundedTrackerRemote remote(
-    "bounded_short_test", connection.get(), 2, true, true, true);
+    "bounded_short_test", connection.get(), 2);
   const size_t initial_capacity = remote.sensor_callback_capacity();
   char payload[sizeof(vrpn_int32)];
   char * cursor = payload;
@@ -363,7 +351,7 @@ TEST(BoundedTrackerRemote, ShortPosePayloadFailsBeforeConcreteDecoder)
   EXPECT_EQ(initial_capacity, remote.sensor_callback_capacity());
 }
 
-TEST(BoundedTrackerRemote, PoseOnlyRemovesTwistAndAccelWireHandlers)
+TEST(BoundedTrackerRemote, UnregisteredTwistAndAccelCallbacksRemainBounded)
 {
   const auto remove_reference = [](vrpn_Connection * connection) {
       if (connection != nullptr) {
@@ -376,13 +364,9 @@ TEST(BoundedTrackerRemote, PoseOnlyRemovesTwistAndAccelWireHandlers)
 
   vrpn_Tracker_Server server("bounded_pose_only_test", connection.get(), 10);
   vrpn_mocap::BoundedTrackerRemote remote(
-    "bounded_pose_only_test", connection.get(), 8, true, false, false);
+    "bounded_pose_only_test", connection.get(), 8);
   int pose_callbacks = 0;
-  int twist_callbacks = 0;
-  int accel_callbacks = 0;
   ASSERT_EQ(0, remote.register_change_handler(&pose_callbacks, &CountPose));
-  ASSERT_EQ(0, remote.register_change_handler(&twist_callbacks, &CountTwist));
-  ASSERT_EQ(0, remote.register_change_handler(&accel_callbacks, &CountAccel));
   const size_t initial_capacity = remote.sensor_callback_capacity();
 
   struct timeval timestamp;
@@ -390,18 +374,35 @@ TEST(BoundedTrackerRemote, PoseOnlyRemovesTwistAndAccelWireHandlers)
   const vrpn_float64 vector[3] = {0.0, 0.0, 0.0};
   const vrpn_float64 quaternion[4] = {0.0, 0.0, 0.0, 1.0};
 
-  // Even an index outside the pose cap is ignored for disabled wire types.
-  EXPECT_EQ(0, server.report_pose_velocity(9, timestamp, vector, quaternion, 1.0));
-  EXPECT_EQ(0, server.report_pose_acceleration(9, timestamp, vector, quaternion, 1.0));
-  EXPECT_FALSE(remote.has_fault());
-  EXPECT_EQ(0, twist_callbacks);
-  EXPECT_EQ(0, accel_callbacks);
+  // Every base-managed sensor-bearing wire handler shares the same preflight.
+  EXPECT_EQ(-1, server.report_pose_velocity(9, timestamp, vector, quaternion, 1.0));
+  EXPECT_EQ(-1, server.report_pose_acceleration(9, timestamp, vector, quaternion, 1.0));
+  EXPECT_TRUE(remote.has_fault());
+  EXPECT_EQ(
+    vrpn_mocap::BoundedTrackerRemote::FaultReason::kSensorOutOfRange,
+    remote.fault().reason);
   EXPECT_EQ(initial_capacity, remote.sensor_callback_capacity());
+  EXPECT_EQ(0, pose_callbacks);
+}
 
-  EXPECT_EQ(0, server.report_pose(7, timestamp, vector, quaternion));
-  EXPECT_FALSE(remote.has_fault());
-  EXPECT_EQ(1, pose_callbacks);
-  EXPECT_GT(remote.sensor_callback_capacity(), initial_capacity);
+TEST(BoundedTrackerRemote, BaseOwnsWireHandlerLifecycleWithoutDuplicateUnregister)
+{
+  const auto remove_reference = [](vrpn_Connection * connection) {
+      if (connection != nullptr) {
+        connection->removeReference();
+      }
+    };
+  const std::shared_ptr<vrpn_Connection> connection(
+    vrpn_create_server_connection("loopback:"), remove_reference);
+  ASSERT_TRUE(connection);
+
+  testing::internal::CaptureStderr();
+  {
+    vrpn_mocap::BoundedTrackerRemote remote(
+      "bounded_clean_destructor_test", connection.get(), 8);
+  }
+  const std::string stderr_output = testing::internal::GetCapturedStderr();
+  EXPECT_EQ(std::string::npos, stderr_output.find("No such handler"));
 }
 
 }  // namespace

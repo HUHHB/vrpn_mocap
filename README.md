@@ -58,15 +58,16 @@ ros2 launch vrpn_mocap client_containment.launch.yaml server:=<server ip> port:=
 ```
 
 The containment configuration creates only `g1_body` and `g1_pelvis_calib`,
-keeps only the pose concrete wire handler and user callback, rejects sensor
-indices above 64, records rate-limited process/lifecycle diagnostics, warns at
-512 MiB RSS, and requests a normal shutdown at 1 GiB RSS.
+registers only the pose user callback, rejects sensor indices above 64 before
+any base-managed VRPN pose/twist/accel wire decoder, records rate-limited
+process/lifecycle diagnostics, warns at 512 MiB RSS, and requests a normal
+shutdown at 1 GiB RSS.
 
 The launch file alone does not apply the process-level `RLIMIT_AS` backstop and
 is not the bounded soak procedure. Use `scripts/bounded_soak.py` for diagnostic
 runs that must remain below 1 GiB; its fixed endpoint/config/executable checks,
-external RSS backstop, 900-second active limit, and bounded cleanup are
-documented below.
+non-relaxable 128 MiB external RSS backstop, 900-second active limit, and
+bounded cleanup are documented below.
 
 #### Parameters
 - `server (string)` -- server name, either ip address or domain name (default: `"localhost"`)

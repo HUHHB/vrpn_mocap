@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 if len(sys.argv) > 1:
@@ -52,6 +53,41 @@ SPEC.loader.exec_module(SOAK)
 
 
 class RuntimePathTests(unittest.TestCase):
+    def test_external_rss_backstop_cannot_be_relaxed_above_128_mib(self):
+        default_args = SOAK.parse_args(
+            ["--rmw", "default", "--acknowledge-read-only-vrpn"]
+        )
+        self.assertEqual(128, default_args.backstop_rss_mib)
+        self.assertEqual(128, SOAK.MAX_BACKSTOP_RSS_MIB)
+
+        with tempfile.TemporaryDirectory(
+            prefix="vrpn_ml2_backstop_", dir="/tmp"
+        ) as temp:
+            executable = pathlib.Path(temp) / "client_node"
+            executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            executable.chmod(0o755)
+            paths = SOAK.RuntimePaths(
+                source_root=SOURCE_ROOT,
+                workspace=pathlib.Path(temp),
+                executable=executable,
+                params_file=SOURCE_ROOT / "config" / "client_containment.yaml",
+            )
+            SOAK.validate_args(default_args, paths)
+
+        for relaxed_limit in (129, 896):
+            with self.subTest(relaxed_limit=relaxed_limit):
+                args = SOAK.parse_args(
+                    [
+                        "--rmw",
+                        "default",
+                        "--backstop-rss-mib",
+                        str(relaxed_limit),
+                        "--acknowledge-read-only-vrpn",
+                    ]
+                )
+                with self.assertRaisesRegex(ValueError, "<=128 MiB"):
+                    SOAK.validate_args(args)
+
     def test_source_and_installed_locations_resolve_same_workspace(self):
         source_paths = SOAK.discover_runtime_paths(
             SOURCE_ROOT / "scripts" / "bounded_soak.py"
@@ -86,7 +122,6 @@ class RuntimePathTests(unittest.TestCase):
             "--params-file",
             "--server",
             "--port",
-            "--output-root",
         ):
             with self.subTest(forbidden=forbidden):
                 with contextlib.redirect_stderr(io.StringIO()):
@@ -136,6 +171,45 @@ class ContainmentParameterTests(unittest.TestCase):
 
 
 class RmwAndProcessIdentityTests(unittest.TestCase):
+    def test_cli_accepts_only_the_three_audited_rmw_modes(self):
+        for mode in ("default", "fastrtps", "cyclone"):
+            with self.subTest(mode=mode):
+                args = SOAK.parse_args(["--rmw", mode])
+                self.assertEqual(mode, args.rmw)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                SOAK.parse_args(["--rmw", "unreviewed"])
+
+    def test_output_root_requires_an_absolute_non_root_path(self):
+        paths = SOAK.RUNTIME_PATHS
+        for invalid in (pathlib.Path("relative"), pathlib.Path("/")):
+            with self.subTest(path=str(invalid)):
+                args = SOAK.parse_args(
+                    [
+                        "--rmw",
+                        "fastrtps",
+                        "--acknowledge-read-only-vrpn",
+                        "--output-root",
+                        str(invalid),
+                    ]
+                )
+                with self.assertRaisesRegex(ValueError, "output root"):
+                    SOAK.validate_args(args, paths)
+
+    def test_output_root_accepts_an_absolute_session_path(self):
+        paths = SOAK.RUNTIME_PATHS
+        args = SOAK.parse_args(
+            [
+                "--rmw",
+                "fastrtps",
+                "--acknowledge-read-only-vrpn",
+                "--output-root",
+                "/tmp/vrpn-supervisor-test-output",
+            ]
+        )
+        with mock.patch.object(SOAK, "find_matching_executable_pids", return_value=[]):
+            SOAK.validate_args(args, paths)
+
     def test_default_accepts_actual_single_concrete_rmw(self):
         libraries = ["librmw_cyclonedds_cpp.so"]
         self.assertEqual(libraries, SOAK.validate_loaded_rmw(libraries, None))

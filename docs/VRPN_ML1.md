@@ -21,12 +21,11 @@ minimum or an index outside `0..max_sensor_index` stops dispatch, records the
 fault, and requests normal ROS shutdown. The loopback unit test checks that the
 user callback is not called and VRPN's internal capacity does not grow.
 
-The derived remote also removes each disabled pose/velocity/acceleration
-concrete VRPN wire handler in its constructor, before the first `mainloop`.
-Containment keeps pose and removes velocity and acceleration at both the wire
-handler and user-callback layers. VRPN 7.35 privately retains its original
-auto-delete records, so destruction retries those removals; the library ignores
-the return value but can print a benign `No such handler` line to stderr.
+VRPN's base remote remains the sole owner of every concrete wire handler and
+its auto-delete record. The sender-specific preflight validates every
+pose/velocity/acceleration/unit-to-sensor report before any concrete decoder;
+containment registers only the pose user callback. This avoids both internal
+sensor-array expansion and duplicate wire-handler unregistration at teardown.
 
 This is a containment based on the installed VRPN 7.35 dispatcher ordering. It
 does not prove that an anomalous sensor caused the historical OOM, nor does it
@@ -55,9 +54,9 @@ complete only if the exact PID is still alive with the original starttime.
 The supervisor then sends SIGINT; only bounded process teardown may follow,
 with a two-second SIGINT/TERM/KILL cleanup deadline. Thus `client_elapsed_sec`
 can be slightly above 900 seconds and must not be described as a process
-lifetime strictly below 15 minutes. RSS is polled every 100 ms. The CLI permits
-an external threshold no higher than 896 MiB; the final runs below explicitly
-use 128 MiB. A 960 MiB `RLIMIT_AS` hard backstop is applied before ROS
+lifetime strictly below 15 minutes. RSS is polled every 100 ms. The CLI default
+and immutable maximum external threshold are both 128 MiB. A 960 MiB
+`RLIMIT_AS` hard backstop is applied before ROS
 initialization. The child
 inherits the supervisor's nonblocking flock and uses Linux `PR_SET_PDEATHSIG`
 plus a fork-parent race check, so a dead supervisor cannot silently release the
@@ -99,6 +98,12 @@ python3 scripts/bounded_soak.py \
 Domain 91 is the matched A/B isolation used below. On this host, CycloneDDS
 0.7.11 crashes while processing discovery traffic on the inherited default
 domain; omit this option only after that independent runtime issue is resolved.
+For later daemon-isolated capture, use the audited `--rmw fastrtps` mode; it
+sets `RMW_IMPLEMENTATION=rmw_fastrtps_cpp` explicitly and verifies the loaded
+concrete library from the exact client process.
+Use `--output-root /absolute/session/path` when another bounded supervisor owns
+the evidence session; the default remains `/tmp/vrpn_ml1_soak`. The child log,
+samples, and metadata still live in one unique, exclusive subdirectory.
 
 Each run writes `metadata.json`, `samples.csv`, and the client's stdout/stderr to
 a unique directory below `/tmp/vrpn_ml1_soak`. A nonblocking lock prevents A and
@@ -136,11 +141,11 @@ stable while the fault source remains unobserved, report
    expand its internal sensor callback array. The wrapper now rejects values
    outside `0..max_sensor_index` before conversion, and the remote preflight
    rejects them before the concrete VRPN handler runs.
-5. Upstream registers pose, twist, and accel callbacks by default. The
-   final containment implementation retains only pose at both concrete
-   wire-handler and user-callback layers. The final runtime runs measured two
-   active pose user callbacks, two pose publishers, and zero twist/accel
-   publishers.
+5. Upstream registers pose, twist, and accel wire handlers by default. The
+   final containment implementation retains only pose at the user-callback
+   layer while its preflight bounds all sensor-bearing wire types. The final
+   runtime runs measured two active pose user callbacks, two pose publishers,
+   and zero twist/accel publishers.
 6. A connection retry does not reconstruct an already mapped raw name, so it
    does not re-register its callback. New unique sender names remain the
    unrestricted-mode growth case; a non-empty allowlist closes that path.
@@ -185,9 +190,8 @@ Trackers, registered two pose callbacks, and created two pose sensor-0
 publishers. Map/live/callback/publisher counts remained `2/2/2/2` throughout;
 no twist or acceleration publisher was created. Shutdown destroyed both
 Trackers, successfully unregistered one pose callback from each, and returned
-the live count to zero. The four one-time `No such handler` lines per run are
-the documented VRPN 7.35 auto-delete retries for the two disabled wire handlers
-on each Tracker, not a runtime fault.
+the live count to zero. ML2 removes the former duplicate-unregistration path;
+teardown must not emit `No such handler` for concrete wire handlers.
 
 Neither run reported a sensor preflight fault, RSS warning/shutdown, connection
 warning, or external backstop. Threads were constant. FD count had only the

@@ -31,14 +31,9 @@ namespace vrpn_mocap
 {
 
 BoundedTrackerRemote::BoundedTrackerRemote(
-  const char * name, vrpn_Connection * connection, const size_t max_sensor_index,
-  const bool enable_pose_handler, const bool enable_twist_handler,
-  const bool enable_accel_handler)
+  const char * name, vrpn_Connection * connection, const size_t max_sensor_index)
 : vrpn_Tracker_Remote(name, connection),
-  max_sensor_index_(max_sensor_index),
-  enable_pose_handler_(enable_pose_handler),
-  enable_twist_handler_(enable_twist_handler),
-  enable_accel_handler_(enable_accel_handler)
+  max_sensor_index_(max_sensor_index)
 {
   if (d_connection == nullptr) {
     throw std::runtime_error("cannot install sensor preflight without a VRPN connection");
@@ -47,35 +42,6 @@ BoundedTrackerRemote::BoundedTrackerRemote(
       vrpn_ANY_TYPE, &BoundedTrackerRemote::Preflight, this, d_sender_id) != 0)
   {
     throw std::runtime_error("failed to install VRPN sensor preflight");
-  }
-
-  // vrpn_Tracker_Remote registers all three concrete wire handlers in its base
-  // constructor. Remove disabled message types before any caller can enter a
-  // connection mainloop. The installed VRPN 7.35 auto-deletion record is
-  // private, so its destructor will harmlessly retry these exact unregisters.
-  RemoveDisabledHandler(
-    enable_pose_handler_, position_m_id, &vrpn_Tracker_Remote::handle_change_message, "pose");
-  RemoveDisabledHandler(
-    enable_twist_handler_, velocity_m_id,
-    &vrpn_Tracker_Remote::handle_vel_change_message, "twist");
-  RemoveDisabledHandler(
-    enable_accel_handler_, accel_m_id,
-    &vrpn_Tracker_Remote::handle_acc_change_message, "accel");
-}
-
-void BoundedTrackerRemote::RemoveDisabledHandler(
-  const bool enabled, const vrpn_int32 message_type, const vrpn_MESSAGEHANDLER handler,
-  const char * message_name)
-{
-  if (enabled) {
-    return;
-  }
-  void * const base_remote = static_cast<vrpn_Tracker_Remote *>(this);
-  if (d_connection->unregister_handler(
-      message_type, handler, base_remote, d_sender_id) != 0)
-  {
-    throw std::runtime_error(
-            std::string("failed to disable VRPN ") + message_name + " wire handler");
   }
 }
 
@@ -104,11 +70,10 @@ int VRPN_CALLBACK BoundedTrackerRemote::Preflight(
 {
   BoundedTrackerRemote * remote = static_cast<BoundedTrackerRemote *>(userdata);
   const bool pose_or_transform =
-    (remote->enable_pose_handler_ && parameter.type == remote->position_m_id) ||
+    parameter.type == remote->position_m_id ||
     parameter.type == remote->unit2sensor_m_id;
   const bool velocity_or_acceleration =
-    (remote->enable_twist_handler_ && parameter.type == remote->velocity_m_id) ||
-    (remote->enable_accel_handler_ && parameter.type == remote->accel_m_id);
+    parameter.type == remote->velocity_m_id || parameter.type == remote->accel_m_id;
   const bool sensor_bearing = pose_or_transform || velocity_or_acceleration;
   if (!sensor_bearing) {
     return 0;

@@ -54,8 +54,7 @@ public:
   };
 
   BoundedTrackerRemote(
-    const char * name, vrpn_Connection * connection, size_t max_sensor_index,
-    bool enable_pose_handler, bool enable_twist_handler, bool enable_accel_handler);
+    const char * name, vrpn_Connection * connection, size_t max_sensor_index);
 
   bool has_fault() const;
   Fault fault() const;
@@ -64,17 +63,10 @@ public:
   static bool SensorIndexInRange(vrpn_int32 sensor, size_t max_sensor_index);
 
 private:
-  void RemoveDisabledHandler(
-    bool enabled, vrpn_int32 message_type, vrpn_MESSAGEHANDLER handler,
-    const char * message_name);
-
   static int VRPN_CALLBACK Preflight(void * userdata, vrpn_HANDLERPARAM parameter);
   void SetFault(FaultReason reason, vrpn_int32 sensor, vrpn_int32 message_type);
 
   const size_t max_sensor_index_;
-  const bool enable_pose_handler_;
-  const bool enable_twist_handler_;
-  const bool enable_accel_handler_;
   std::atomic<FaultReason> fault_reason_{FaultReason::kNone};
   std::atomic<vrpn_int32> fault_sensor_{-1};
   std::atomic<vrpn_int32> fault_message_type_{-1};

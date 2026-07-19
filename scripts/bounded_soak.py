@@ -72,7 +72,7 @@ CLEANUP_GRACE_SEC = 2.0
 SIGINT_GRACE_SEC = 1.25
 SIGTERM_GRACE_SEC = 0.5
 MAX_AS_LIMIT_MIB = 960
-MAX_BACKSTOP_RSS_MIB = 896
+MAX_BACKSTOP_RSS_MIB = 128
 LOCK_PATH = pathlib.Path("/tmp/vrpn_mocap_bounded_soak.lock")
 OUTPUT_ROOT = pathlib.Path("/tmp/vrpn_ml1_soak")
 CONCRETE_RMW_PATTERN = re.compile(
@@ -125,12 +125,20 @@ RUNTIME_PATHS = discover_runtime_paths(pathlib.Path(__file__))
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rmw", required=True, choices=("default", "cyclone"))
+    parser.add_argument(
+        "--rmw", required=True, choices=("default", "fastrtps", "cyclone")
+    )
     parser.add_argument("--duration-sec", type=int, default=MAX_DURATION_SEC)
     parser.add_argument("--ros-domain-id", type=int)
     parser.add_argument("--as-limit-mib", type=int, default=MAX_AS_LIMIT_MIB)
     parser.add_argument(
         "--backstop-rss-mib", type=int, default=MAX_BACKSTOP_RSS_MIB
+    )
+    parser.add_argument(
+        "--output-root",
+        type=pathlib.Path,
+        default=OUTPUT_ROOT,
+        help="root for the unique durable supervisor evidence directory",
     )
     parser.add_argument(
         "--acknowledge-read-only-vrpn",
@@ -209,7 +217,14 @@ def validate_args(args: argparse.Namespace, paths: RuntimePaths = RUNTIME_PATHS)
         or args.backstop_rss_mib > MAX_BACKSTOP_RSS_MIB
         or args.backstop_rss_mib >= args.as_limit_mib
     ):
-        raise ValueError("RSS backstop must be positive, <=896 MiB, and below AS limit")
+        raise ValueError(
+            "RSS backstop must be positive, <={} MiB, and below AS limit".format(
+                MAX_BACKSTOP_RSS_MIB
+            )
+        )
+    output_root = args.output_root.expanduser()
+    if not output_root.is_absolute() or output_root == pathlib.Path("/"):
+        raise ValueError("output root must be an absolute, non-root path")
     if not paths.executable.is_file() or not os.access(paths.executable, os.X_OK):
         raise ValueError(
             "client executable is missing or not executable: {}".format(
@@ -394,7 +409,9 @@ def run(
 ) -> int:
     lock_fd = lock_file.fileno()
     stamp = dt.datetime.now().strftime("%Y%m%dT%H%M%S")
-    output = OUTPUT_ROOT / "{}_{}".format(stamp, args.rmw)
+    output_root = args.output_root.expanduser().resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
+    output = output_root / "{}_{}".format(stamp, args.rmw)
     output.mkdir(parents=True, exist_ok=False)
     stdout_path = output / "client.log"
     csv_path = output / "samples.csv"
@@ -407,6 +424,9 @@ def run(
     if args.rmw == "default":
         environment.pop("RMW_IMPLEMENTATION", None)
         expected_rmw = None
+    elif args.rmw == "fastrtps":
+        environment["RMW_IMPLEMENTATION"] = "rmw_fastrtps_cpp"
+        expected_rmw = "librmw_fastrtps_cpp.so"
     else:
         environment["RMW_IMPLEMENTATION"] = "rmw_cyclonedds_cpp"
         expected_rmw = "librmw_cyclonedds_cpp.so"
@@ -438,6 +458,7 @@ def run(
         "watchdog_poll_sec": WATCHDOG_POLL_SEC,
         "as_limit_mib": args.as_limit_mib,
         "backstop_rss_mib": args.backstop_rss_mib,
+        "output_root": str(output_root),
         "cyclonedds_uri_present_in_child": "CYCLONEDDS_URI" in environment,
         "single_instance_enforcement": (
             "nonblocking flock inherited by child plus pre-spawn /proc executable scan"

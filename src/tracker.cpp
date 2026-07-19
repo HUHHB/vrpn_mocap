@@ -84,8 +84,7 @@ Tracker::Tracker(const std::string & tracker_name)
   max_sensor_index_(ValidatedMaxSensorIndex(
       declare_parameter<int64_t>("max_sensor_index", 64))),
   connection_(nullptr),
-  vrpn_tracker_(
-    name_.c_str(), nullptr, max_sensor_index_, publish_pose_, publish_twist_, publish_accel_)
+  vrpn_tracker_(name_.c_str(), nullptr, max_sensor_index_)
 {
   Init();
 
@@ -110,9 +109,7 @@ Tracker::Tracker(
   max_sensor_index_(ValidatedMaxSensorIndex(
       base_node.get_parameter("max_sensor_index").as_int())),
   connection_(connection),
-  vrpn_tracker_(
-    name_.c_str(), connection.get(), max_sensor_index_, publish_pose_, publish_twist_,
-    publish_accel_)
+  vrpn_tracker_(name_.c_str(), connection.get(), max_sensor_index_)
 {
   Init();
 }
